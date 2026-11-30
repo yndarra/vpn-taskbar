@@ -1,0 +1,3 @@
+# .bat и .vbs храним байт в байт с CRLF: с LF cmd ломается на кириллице
+*.bat -text
+*.vbs -text
