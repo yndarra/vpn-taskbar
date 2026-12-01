@@ -35,6 +35,7 @@ from pathlib import Path
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
 import socket
+import ssl
 
 import split_link
 from vpn_detect import (GEO_HOST, read_routes, find_vpn, interface_present, interface_ipv4, pin_to_interface,
@@ -456,14 +457,22 @@ def taskbar_is_light() -> bool:
 
 # ─── Страна по IP ──────────────────────────────────────────────────────────
 
+# Запасной сервис страны — ipwho.is (HTTPS, названия на нужном языке, ключ не нужен).
+# ip-api.com отвечает не из всех сетей: у пользователя из России напрямую, без VPN, запрос
+# к нему уходит в таймаут — и без запасного сервиса виджет не мог показать местоположение.
+GEO_FALLBACK_HOST = "ipwho.is"
+
+
 class _PinnedConnection(http.client.HTTPConnection):
-    """HTTP-соединение строго через один интерфейс: сокет привязан к его адресу
+    """HTTP(S)-соединение строго через один интерфейс: сокет привязан к его адресу
     и закреплён за ним (IP_UNICAST_IF) — пакеты не уйдут через другой адаптер."""
 
-    def __init__(self, host: str, if_index: int, source_ip: str, timeout: float):
-        super().__init__(host, 80, timeout=timeout)
+    def __init__(self, host: str, if_index: int, source_ip: str, timeout: float, tls: bool = False):
+        super().__init__(host, 443 if tls else 80, timeout=timeout)
         self._if_index = if_index
         self._source_ip = source_ip
+        # HTTPS — тот же HTTP поверх TLS: оборачиваем свой закреплённый сокет сами
+        self._tls = ssl.create_default_context() if tls else None
 
     def connect(self):
         try:
@@ -478,28 +487,88 @@ class _PinnedConnection(http.client.HTTPConnection):
             pin_to_interface(sock, self._if_index)
             sock.bind((self._source_ip, 0))
             sock.connect(address)
-        except OSError:
+            if self._tls:
+                sock = self._tls.wrap_socket(sock, server_hostname=self.host)
+        except OSError:  # ssl.SSLError — тоже OSError
             sock.close()
             raise
         self.sock = sock
 
 
+def _get_json(conn: http.client.HTTPConnection, path: str) -> dict:
+    try:
+        conn.request("GET", path, headers={"User-Agent": "vpn-taskbar/1.0", "Connection": "close"})
+        resp = conn.getresponse()
+        return json.loads(resp.read().decode("utf-8"))
+    finally:
+        conn.close()
+
+
+def _windows_country_name(code: str) -> str | None:
+    """Короткое название страны из самой Windows («Россия», а не «Российская Федерация», как
+    пишет ipwho.is) — только если язык Windows совпадает с языком виджета, иначе None."""
+    if not code:
+        return None
+    try:
+        k32 = ctypes.windll.kernel32
+        if {"ru": 0x19, "en": 0x09}.get(LANG) != k32.GetUserDefaultUILanguage() & 0x3FF:
+            return None
+        buf = ctypes.create_unicode_buffer(128)
+        if k32.GetGeoInfoEx(code, 8, buf, 128) > 0:  # 8 — GEO_FRIENDLYNAME (Windows 10+)
+            return buf.value or None
+    except (AttributeError, OSError):
+        pass
+    return None
+
+
+def _geo_ip_api(if_index: int, source_ip: str) -> dict:
+    data = _get_json(_PinnedConnection(GEO_HOST, if_index, source_ip, GEO_TIMEOUT_SEC), GEO_PATH)
+    if data.get("status") != "success":
+        raise RuntimeError(data.get("message") or "ошибка")
+    return data
+
+
+def _geo_ipwho(if_index: int, source_ip: str) -> dict:
+    """ipwho.is — ответ приводим к виду ip-api.com (country, countryCode, city, isp, query)."""
+    data = _get_json(_PinnedConnection(GEO_FALLBACK_HOST, if_index, source_ip, GEO_TIMEOUT_SEC, tls=True),
+                     f"/?lang={LANG}")
+    if not data.get("success"):
+        raise RuntimeError(data.get("message") or "ошибка")
+    code = (data.get("country_code") or "").upper()
+    return {
+        "status": "success",
+        "country": _windows_country_name(code) or data.get("country") or code,
+        "countryCode": code,
+        "city": data.get("city") or "",
+        "isp": (data.get("connection") or {}).get("isp") or "",
+        "query": data.get("ip") or "",
+    }
+
+
+GEO_SOURCES = [(GEO_HOST, _geo_ip_api), (GEO_FALLBACK_HOST, _geo_ipwho)]
+# Какой сервис ответил в прошлый раз через этот интерфейс — его спрашиваем первым
+# (чтобы без VPN не ждать каждый раз таймаут ip-api.com)
+_last_good_source: dict[int, str] = {}
+
+
 def fetch_geo(if_index: int, source_ip: str) -> dict:
-    """Спросить у ip-api.com страну нашего внешнего IP — строго через интерфейс VPN.
+    """Спросить страну нашего внешнего IP строго через интерфейс if_index: с VPN — через туннель,
+    без VPN — через основное подключение. Сначала ip-api.com, не ответил — ipwho.is.
 
     Если через VPN запрос не проходит, мы покажем «не определена», а не страну провайдера
     (страну без VPN показывать нельзя).
     """
-    conn = _PinnedConnection(GEO_HOST, if_index, source_ip, GEO_TIMEOUT_SEC)
-    try:
-        conn.request("GET", GEO_PATH, headers={"User-Agent": "vpn-taskbar/1.0", "Connection": "close"})
-        resp = conn.getresponse()
-        data = json.loads(resp.read().decode("utf-8"))
-    finally:
-        conn.close()
-    if data.get("status") != "success":
-        raise RuntimeError(data.get("message") or "ip-api: error")
-    return data
+    preferred = _last_good_source.get(if_index)
+    order = sorted(GEO_SOURCES, key=lambda source: source[0] != preferred)
+    errors = []
+    for name, source in order:
+        try:
+            data = source(if_index, source_ip)
+            _last_good_source[if_index] = name
+            return data
+        except Exception as e:  # сеть, таймаут, неожиданный ответ — пробуем следующий сервис
+            errors.append(f"{name}: {e}")
+    raise RuntimeError("; ".join(errors))
 
 
 def _is_public(ip: str) -> bool:

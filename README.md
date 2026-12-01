@@ -39,7 +39,7 @@ All settings are optional. To change them, copy `config.example.json` to `config
 
 ## Privacy
 
-The only network request goes to [ip-api.com](https://ip-api.com) (country, city and provider of your external IP). It is made on a new connection, on a network change and on Refresh. The free ip-api tier works over plain HTTP. Nothing else is sent anywhere. Errors are logged to `%LOCALAPPDATA%\vpn-taskbar\taskbar.log`.
+The widget asks [ip-api.com](https://ip-api.com) for the country, city and provider of your external IP; if ip-api does not answer (it is unreachable from some networks), it asks [ipwho.is](https://ipwho.is) over HTTPS instead. Requests are made on a new connection, on a network change and on Refresh. The free ip-api tier works over plain HTTP. If Windows DNS fails right after the VPN connects, the widget looks up the service's address itself (public DNS through the same connection, then your router). Nothing else is sent anywhere. Errors are logged to `%LOCALAPPDATA%\vpn-taskbar\taskbar.log`.
 
 ## License
 
