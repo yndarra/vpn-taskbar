@@ -8,9 +8,12 @@
 Что делает установка:
   • ставит Pillow, если его нет (pip install --user);
   • рисует значки из системного шрифта Segoe Fluent Icons в %LOCALAPPDATA%\\vpn-taskbar\\icons;
-  • ярлык «VPN Taskbar» — в автозагрузку и в меню «Пуск» (чтобы вернуть закрытый виджет);
+  • задание Планировщика «VPN Taskbar» — запуск при входе в Windows. Ярлык в папке
+    «Автозагрузка» Windows запускает с задержкой (бывало 2–3 минуты после входа), задание —
+    сразу. Права администратора не нужны. Старый ярлык из «Автозагрузки» убирается;
+  • ярлык «VPN Taskbar» в меню «Пуск» (чтобы вернуть закрытый виджет);
   • закрывает уже запущенный виджет (если был) и запускает новый.
-Ярлыки указывают на тот Python, которым запущена установка, и на эту папку —
+Задание и ярлык указывают на тот Python, которым запущена установка, и на эту папку —
 если папку переместишь, запусти установку ещё раз.
 """
 
@@ -104,6 +107,46 @@ def make_shortcut(path: Path, script: Path, icon: Path | None, description: str)
     print(f"  ярлык: {path}")
 
 
+TASK_NAME = WIDGET_NAME  # имя задания в Планировщике
+
+
+def register_logon_task() -> bool:
+    """Задание «при входе в Windows» только для текущего пользователя, без повышенных прав.
+    Без ограничения времени работы (по умолчанию Планировщик остановил бы виджет через 3 дня)
+    и с обычным приоритетом (по умолчанию у заданий он пониженный). Параметры — через
+    переменные окружения, чтобы пробелы и кавычки в путях ничего не ломали."""
+    command = (
+        "$ErrorActionPreference = 'Stop';"
+        "$user = \"$env:USERDOMAIN\\$env:USERNAME\";"
+        "$a = New-ScheduledTaskAction -Execute $env:TASK_EXE -Argument $env:TASK_ARGS"
+        " -WorkingDirectory $env:TASK_DIR;"
+        "$t = New-ScheduledTaskTrigger -AtLogOn -User $user;"
+        "$p = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited;"
+        "$s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries"
+        " -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -Priority 5;"
+        "Register-ScheduledTask -TaskName $env:TASK_NAME -Action $a -Trigger $t -Principal $p"
+        " -Settings $s -Description $env:TASK_DESC -Force | Out-Null"
+    )
+    env = dict(os.environ, TASK_NAME=TASK_NAME, TASK_EXE=str(pythonw()),
+               TASK_ARGS=f'-X utf8 "{WIDGET_SCRIPT}"', TASK_DIR=str(PROJECT),
+               TASK_DESC="Страна VPN и режим сплит-туннеля на панели задач (запуск при входе в Windows)")
+    result = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", command],
+                            env=env, capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
+    if result.returncode != 0:
+        print("  не удалось создать задание Планировщика:",
+              result.stderr.decode("oem", "replace").strip().splitlines()[-1:])
+        return False
+    print(f"  задание Планировщика: «{TASK_NAME}» (при входе в Windows)")
+    return True
+
+
+def remove_logon_task() -> bool:
+    """Удалить задание автозапуска. True — оно было."""
+    result = subprocess.run(["schtasks", "/Delete", "/TN", TASK_NAME, "/F"],
+                            capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
+    return result.returncode == 0
+
+
 def close_widget(wait_sec: float = 5.0) -> bool:
     """Закрыть запущенный виджет (если есть). True — был запущен."""
     user32 = ctypes.windll.user32
@@ -130,8 +173,17 @@ def install():
         print("Не получилось поставить Pillow — поставь вручную: py -m pip install Pillow")
         return 1
     icons = make_icons()
-    make_shortcut(STARTUP / f"{WIDGET_NAME}.lnk", WIDGET_SCRIPT, icons.get("vpn"),
-                  "Страна VPN и режим сплит-туннеля на панели задач")
+    startup_link = STARTUP / f"{WIDGET_NAME}.lnk"
+    if register_logon_task():
+        # Задание заменяет ярлык в «Автозагрузке» (иначе виджет запускался бы дважды —
+        # второй сам закроется, но зачем)
+        if startup_link.exists():
+            startup_link.unlink()
+            print(f"  убран старый ярлык автозагрузки: {startup_link}")
+    else:
+        # Планировщик недоступен — по-старому, через папку «Автозагрузка» (с задержкой Windows)
+        make_shortcut(startup_link, WIDGET_SCRIPT, icons.get("vpn"),
+                      "Страна VPN и режим сплит-туннеля на панели задач")
     make_shortcut(START_MENU / f"{WIDGET_NAME}.lnk", WIDGET_SCRIPT, icons.get("vpn"),
                   "Страна VPN и режим сплит-туннеля на панели задач")
     if close_widget():
@@ -143,6 +195,8 @@ def install():
 
 
 def uninstall():
+    if remove_logon_task():
+        print(f"  удалено задание Планировщика «{TASK_NAME}»")
     for path in (STARTUP / f"{WIDGET_NAME}.lnk", START_MENU / f"{WIDGET_NAME}.lnk"):
         if path.exists():
             path.unlink()
@@ -155,7 +209,7 @@ def uninstall():
 
 def main():
     parser = argparse.ArgumentParser(description="Установка VPN Taskbar")
-    parser.add_argument("--uninstall", action="store_true", help="убрать ярлыки и закрыть виджет")
+    parser.add_argument("--uninstall", action="store_true", help="убрать автозапуск, ярлык и закрыть виджет")
     args = parser.parse_args()
     return uninstall() if args.uninstall else install()
 

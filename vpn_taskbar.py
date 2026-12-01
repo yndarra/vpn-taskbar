@@ -37,7 +37,8 @@ from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 import socket
 
 import split_link
-from vpn_detect import GEO_HOST, read_routes, find_vpn, interface_present, interface_ipv4, pin_to_interface
+from vpn_detect import (GEO_HOST, read_routes, find_vpn, interface_present, interface_ipv4, pin_to_interface,
+                        resolve_without_windows_dns)
 
 # ─── Настройки ─────────────────────────────────────────────────────────────
 
@@ -71,8 +72,10 @@ CONFIG = load_config()
 GEO_FIELDS = "status,message,country,countryCode,city,isp,query"
 GEO_TIMEOUT_SEC = 8
 # Первая попытка — через 2 с после последнего изменения маршрутов (VPN ставит их пачкой),
-# дальше, если не вышло, — реже. После последней попытки ждём следующего события.
-GEO_RETRY_DELAYS = [2, 5, 15, 60, 300]
+# дальше, если не вышло, — чуть реже, но не дольше 2 минут между попытками (раньше последняя
+# пауза была 5 минут — столько после включения ПК и висело «Страна не определена»).
+# Всего около 4 минут попыток; после последней ждём следующего события сети.
+GEO_RETRY_DELAYS = [2, 4, 8, 15, 30, 60, 120]
 # Контрольная проверка маршрутов без событий — раз в 30 минут (дёшево: без сети)
 SAFETY_RECHECK_SEC = 1800
 # Пачка изменений маршрутов — ждём секунду тишины и проверяем один раз
@@ -463,7 +466,12 @@ class _PinnedConnection(http.client.HTTPConnection):
         self._source_ip = source_ip
 
     def connect(self):
-        address = socket.getaddrinfo(self.host, self.port, socket.AF_INET, socket.SOCK_STREAM)[0][4]
+        try:
+            address = socket.getaddrinfo(self.host, self.port, socket.AF_INET, socket.SOCK_STREAM)[0][4]
+        except socket.gaierror:
+            # DNS Windows не отвечает (бывает первые минуты после подключения VPN) —
+            # спрашиваем публичный DNS сами (см. resolve_without_windows_dns)
+            address = (resolve_without_windows_dns(self.host, self._if_index, self._source_ip), self.port)
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
             sock.settimeout(self.timeout)
@@ -740,6 +748,9 @@ class Watcher(threading.Thread):
             self.retry_index = None
         except Exception as e:
             self.geo_error = self.geo is None
+            if self.retry_index <= 0:
+                # Причину первой неудачи пишем в журнал — потом видно, почему страна запоздала
+                log(f"Страну с первого раза определить не удалось: {e} — пробую ещё")
             next_index = max(self.retry_index, 0) + 1
             if next_index >= len(GEO_RETRY_DELAYS):
                 self.retry_index = None  # хватит; следующая попытка — при следующем событии сети
@@ -1092,6 +1103,9 @@ class TaskbarWidget:
         ]
         self._hook_tray_moves()
         self.sync_bars()
+        # Виджет стартует Планировщиком сразу при входе в Windows — панели задач на других
+        # мониторах проводник может создать чуть позже: поищем их ещё раз через 2 с и 10 с
+        self._resync_soon()
         self.watcher = Watcher(self)
         self.watcher.start()
 

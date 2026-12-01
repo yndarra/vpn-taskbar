@@ -22,7 +22,7 @@ The country and city of your external IP, right on the Windows 11 taskbar, on ev
 You need Windows 11, [Python 3.10+](https://www.python.org/downloads/) with the `py` launcher, and Pillow (installed automatically).
 
 1. Download the repository into a permanent folder.
-2. Run **`install.bat`**. It adds "VPN Taskbar" to Startup and to the Start menu and starts the widget.
+2. Run **`install.bat`**. It registers a "VPN Taskbar" Task Scheduler task that starts the widget right at sign-in (no admin rights needed; the Startup folder would delay it by a minute or more), adds a Start menu shortcut and starts the widget.
 
 `uninstall.bat` removes the shortcuts. If you move the folder, run `install.bat` again.
 
