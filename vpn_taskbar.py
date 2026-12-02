@@ -618,6 +618,10 @@ class Watcher(threading.Thread):
         self.geo = None              # ответ ip-api.com
         self.geo_error = False
         self.retry_index = None      # номер следующей попытки из GEO_RETRY_DELAYS (None — не нужно)
+        # Страна VPN по данным окна сплит-туннеля (оно её перепроверяет само), на которую мы уже
+        # отреагировали. Страну меняют и на сервере VPN, без переподключения — тогда на ПК не
+        # меняется ничего, кроме этой записи сплита, и по ней виджет спрашивает страну заново.
+        self.split_country_seen = None
 
     def _on_net_change(self, _context, _row, _kind):
         kernel32.SetEvent(self.net_event)
@@ -754,6 +758,17 @@ class Watcher(threading.Thread):
     def _run(self):
         while True:
             signature, vpn, split_alive, state = self._snapshot()
+
+            # Сплит-туннель увидел другую страну VPN, чем показываем мы (её поменяли на сервере
+            # VPN, без переподключения) — спросить страну заново, как по «Обновить». Реагируем
+            # один раз на каждую новую страну сплита: базы стран у сервисов бывают разные, и
+            # без этого расхождение «AT у одного, UA у другого» гоняло бы запросы по кругу.
+            split_cc = (state.get("vpn_country") or None) if split_alive else None
+            if (split_cc and split_cc != self.split_country_seen and self.geo and signature is not None
+                    and signature[0] != "direct" and (self.geo.get("countryCode") or "").upper() != split_cc):
+                self.refresh_requested = True
+            if split_cc:
+                self.split_country_seen = split_cc
 
             if signature != self.geo_signature or self.refresh_requested:
                 # Новое подключение (или VPN пропал, или попросили обновить)
