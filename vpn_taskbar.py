@@ -212,6 +212,7 @@ user32 = ctypes.WinDLL("user32", use_last_error=True)
 gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+dwmapi = ctypes.WinDLL("dwmapi")
 iphlpapi = ctypes.WinDLL("iphlpapi", use_last_error=True)
 
 LRESULT = ctypes.c_ssize_t
@@ -239,6 +240,9 @@ WS_EX_TOPMOST = 0x00000008
 WS_EX_TOOLWINDOW = 0x00000080
 WS_EX_LAYERED = 0x00080000
 WS_EX_NOACTIVATE = 0x08000000
+WS_EX_TRANSPARENT = 0x00000020
+GWL_EXSTYLE = -20
+DWMWA_CLOAKED = 14  # окно «спрятано» системой (другой рабочий стол, свёрнутое UWP)
 MA_NOACTIVATE = 3
 HTCLIENT = 1
 SW_HIDE = 0
@@ -618,10 +622,14 @@ class Watcher(threading.Thread):
         self.geo = None              # ответ ip-api.com
         self.geo_error = False
         self.retry_index = None      # номер следующей попытки из GEO_RETRY_DELAYS (None — не нужно)
-        # Страна VPN по данным окна сплит-туннеля (оно её перепроверяет само), на которую мы уже
-        # отреагировали. Страну меняют и на сервере VPN, без переподключения — тогда на ПК не
-        # меняется ничего, кроме этой записи сплита, и по ней виджет спрашивает страну заново.
-        self.split_country_seen = None
+        # Когда попытка (time.monotonic()). Время — абсолютное: раньше пауза отсчитывалась заново
+        # после каждого события сети/папки сплита, и при частых событиях (сразу после подключения
+        # VPN) попытка откладывалась снова и снова
+        self.retry_at = 0.0
+        # Расхождение «страна VPN по окну сплита (оно её перепроверяет само) ≠ наша», на которое
+        # мы уже ответили новым запросом: (страна сплита, наш внешний IP). Страну меняют и на
+        # сервере VPN, без переподключения — тогда на ПК не меняется ничего, кроме записи сплита.
+        self.split_mismatch_tried = None
 
     def _on_net_change(self, _context, _row, _kind):
         kernel32.SetEvent(self.net_event)
@@ -759,16 +767,21 @@ class Watcher(threading.Thread):
         while True:
             signature, vpn, split_alive, state = self._snapshot()
 
-            # Сплит-туннель увидел другую страну VPN, чем показываем мы (её поменяли на сервере
-            # VPN, без переподключения) — спросить страну заново, как по «Обновить». Реагируем
-            # один раз на каждую новую страну сплита: базы стран у сервисов бывают разные, и
-            # без этого расхождение «AT у одного, UA у другого» гоняло бы запросы по кругу.
+            # Сплит-туннель видит другую страну VPN, чем показываем мы (её поменяли на сервере
+            # VPN, без переподключения; или мы спросили в первые секунды подключения, пока
+            # сервер VPN ещё выпускал со своего адреса) — спросить страну заново, как по
+            # «Обновить». Один раз на пару «страна сплита + наш внешний IP»: базы стран у
+            # сервисов бывают разные, и без этого расхождение «AT у одного, UA у другого»
+            # гоняло бы запросы по кругу. Сравниваем, только когда наша страна уже известна
+            # (2026-12-05: раньше страна сплита запоминалась до нашего ответа, и виджет часами
+            # показывал «Словению», которую получил в момент подключения).
             split_cc = (state.get("vpn_country") or None) if split_alive else None
-            if (split_cc and split_cc != self.split_country_seen and self.geo and signature is not None
-                    and signature[0] != "direct" and (self.geo.get("countryCode") or "").upper() != split_cc):
-                self.refresh_requested = True
-            if split_cc:
-                self.split_country_seen = split_cc
+            if split_cc and self.geo and signature is not None and signature[0] != "direct":
+                geo_cc = (self.geo.get("countryCode") or "").upper()
+                key = (split_cc, self.geo.get("query"))
+                if geo_cc != split_cc and key != self.split_mismatch_tried:
+                    self.split_mismatch_tried = key
+                    self.refresh_requested = True
 
             if signature != self.geo_signature or self.refresh_requested:
                 # Новое подключение (или VPN пропал, или попросили обновить)
@@ -779,16 +792,15 @@ class Watcher(threading.Thread):
                 self.retry_index = 0 if signature is not None else None
                 if self.refresh_requested and signature is not None:
                     self.retry_index = -1  # обновление по просьбе — сразу, без паузы
+                self.retry_at = time.monotonic() + (0 if self.retry_index == -1 else GEO_RETRY_DELAYS[0])
                 self.refresh_requested = False
             self._publish(signature, split_alive, state)
 
             # Ждём событий; если страну ещё надо спросить — не дольше паузы до попытки
             if self.retry_index is None:
                 timeout = SAFETY_RECHECK_SEC
-            elif self.retry_index < 0:
-                timeout = 0
             else:
-                timeout = GEO_RETRY_DELAYS[self.retry_index]
+                timeout = max(0.0, self.retry_at - time.monotonic())
             handles = [self.stop_event, self.net_event]
             if self.dir_handle:
                 handles.append(self.dir_handle)
@@ -801,9 +813,12 @@ class Watcher(threading.Thread):
 
             if result == WAIT_OBJECT_0:
                 return  # выход
+            if self.retry_index is not None and time.monotonic() >= self.retry_at - 0.05:
+                # Время попытки пришло (по таймауту или вместе с другим событием) — спрашиваем
+                self._try_geo(vpn, signature)
+                if result == WAIT_TIMEOUT:
+                    continue
             if result == WAIT_TIMEOUT:
-                if self.retry_index is not None:
-                    self._try_geo(vpn, signature)
                 continue
             if mutex_slot is not None and result in (WAIT_OBJECT_0 + mutex_slot, WAIT_ABANDONED_0 + mutex_slot):
                 # Мы «получили» мьютекс — окно сплит-туннеля им больше не владеет. Брошенный
@@ -841,6 +856,7 @@ class Watcher(threading.Thread):
                 log(f"Страну определить не удалось: {e}")
             else:
                 self.retry_index = next_index
+                self.retry_at = time.monotonic() + GEO_RETRY_DELAYS[next_index]
 
 
 # ─── Рисование надписи ─────────────────────────────────────────────────────
@@ -872,6 +888,10 @@ class AnimatedLine:
     вниз и гаснут), потом новый печатается с начала (буквы по очереди вырастают снизу).
     Время стирания и печати не зависит от длины текста. Пришёл ещё один текст, пока идёт
     анимация, — он дождётся конца и сменит предыдущий так же.
+
+    Общая подпись не мигает: если старый и новый текст начинаются одинаково до двоеточия
+    («Сплит: только Claude» → «Сплит: РФ мимо VPN»), «Сплит: » стоит на месте, а стирается
+    и печатается только то, что после неё. Подписи разные — меняется вся строка.
     """
 
     def __init__(self):
@@ -879,6 +899,7 @@ class AnimatedLine:
         self.target = ""        # текст, который должен стать
         self.phase = None       # None — покой, "erase" — стираем text, "type" — печатаем text
         self.start = 0.0
+        self.keep = 0           # сколько первых букв (общая подпись «Сплит: ») не анимируются
         self.on_type = None     # что сделать, когда новый текст начнёт печататься (цветная волна)
 
     def set(self, text: str, now: float, on_type=None) -> bool:
@@ -897,11 +918,22 @@ class AnimatedLine:
         self.text = self.target = text
         self.phase = None
 
+    @staticmethod
+    def _shared_label(old: str, new: str) -> int:
+        """Длина общей подписи до двоеточия включительно («Сплит: »), 0 — подписи разные."""
+        i = old.find(": ")
+        if i < 0:
+            return 0
+        label = old[:i + 2]
+        return len(label) if new.startswith(label) else 0
+
     def _begin(self, now: float):
         self.start = now
-        if self.text:
-            self.phase = "erase"
-        elif self.target:
+        self.keep = self._shared_label(self.text, self.target)
+        if len(self.text) > self.keep:
+            self.phase = "erase"  # стираем то, что после общей подписи (или всё)
+        elif self.target != self.text:
+            # Осталась только общая подпись (или ничего) — печатаем новый текст после неё
             self.phase = "type"
             self.text = self.target
             self._fire()
@@ -917,7 +949,7 @@ class AnimatedLine:
         """Перейти к следующей фазе, если текущая закончилась. True — анимация идёт."""
         t = now - self.start
         if self.phase == "erase" and t >= TEXT_ERASE_SEC + LETTER_MOVE_SEC:
-            self.text = ""
+            self.text = self.text[:self.keep]  # общая подпись остаётся на месте
             self._begin(now)
         elif self.phase == "type" and t >= TEXT_TYPE_SEC + LETTER_MOVE_SEC:
             self.phase = None
@@ -936,16 +968,21 @@ class AnimatedLine:
             return width_text, tuple((ch, 0.0, 1.0) for ch in self.text)
         t = now - self.start
         letters = []
+        keep = min(self.keep, n)
+        moving = max(n - keep, 1)  # сколько букв анимируется (без общей подписи)
         for i, ch in enumerate(self.text):
+            if i < keep:
+                letters.append((ch, 0.0, 1.0))  # общая подпись «Сплит: » стоит на месте
+                continue
             if self.phase == "erase":
                 # Стирание с конца: последняя буква уходит первой
-                t0 = (n - 1 - i) / n * TEXT_ERASE_SEC
+                t0 = (n - 1 - i) / moving * TEXT_ERASE_SEC
                 k = t - t0
                 drop = _ease_out(k / LETTER_MOVE_SEC) if k > 0 else 0.0
                 alpha = 1 - min(max(k / LETTER_FADE_SEC, 0.0), 1.0)
             else:
-                # Печать с начала: первая буква вырастает первой
-                t0 = i / n * TEXT_TYPE_SEC
+                # Печать с начала (после общей подписи): первая буква вырастает первой
+                t0 = (i - keep) / moving * TEXT_TYPE_SEC
                 k = t - t0
                 drop = 1 - _ease_out(k / LETTER_MOVE_SEC) if k > 0 else 1.0
                 alpha = min(max(k / LETTER_FADE_SEC, 0.0), 1.0)
@@ -1115,6 +1152,17 @@ def _class_name(hwnd) -> str:
     return buf.value
 
 
+_sig(user32.GetWindowLongW, ctypes.c_long, wt.HWND, ctypes.c_int)
+_sig(user32.IsIconic, wt.BOOL, wt.HWND)
+_sig(dwmapi.DwmGetWindowAttribute, ctypes.c_long, wt.HWND, wt.DWORD, ctypes.c_void_p, wt.DWORD)
+
+
+def _cloaked(hwnd) -> bool:
+    """Окно «спрятано» системой: на другом виртуальном рабочем столе, скрытое окно UWP."""
+    value = wt.DWORD()
+    return dwmapi.DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, ctypes.byref(value), 4) == 0 and value.value != 0
+
+
 def find_taskbars() -> list[int]:
     """Все панели задач: главная и на остальных мониторах."""
     found = []
@@ -1146,7 +1194,7 @@ class TaskbarWidget:
         self.painter = Painter()
         self.view_lock = threading.Lock()
         self.view = {"vpn": False, "local": False, "online": False, "geo": None, "geo_error": False, "split": None}
-        self.fullscreen_monitor = None   # монитор, на котором сейчас полноэкранное окно
+        self.fullscreen_monitors = set()  # мониторы, где панель задач закрыта окном во весь экран
         self.anim_start = None           # время начала цветной волны (None — не идёт)
         self.geo_key = None              # (страна, город, IP) — сменился → играем волну
         # Две строки надписи, каждая меняет текст «по буквам» (см. AnimatedLine)
@@ -1399,7 +1447,7 @@ class TaskbarWidget:
         if not user32.IsWindow(bar.overlay) or not user32.IsWindow(bar.tray):
             return
         monitor = user32.MonitorFromWindow(bar.tray, MONITOR_DEFAULTTONEAREST)
-        if not lines or (self.fullscreen_monitor and monitor == self.fullscreen_monitor):
+        if not lines or monitor in self.fullscreen_monitors:
             if bar.last_frame is not None:
                 user32.ShowWindow(bar.overlay, SW_HIDE)
                 bar.last_frame = None
@@ -1449,24 +1497,59 @@ class TaskbarWidget:
 
     # Полноэкранные приложения (игры, видео): надпись прячем только на их мониторе
 
-    def check_fullscreen(self):
-        """Найти монитор, который целиком занят активным окном (игра, видео, F11 в браузере)."""
-        monitor = None
-        fg = user32.GetForegroundWindow()
-        if fg and _class_name(fg) not in SHELL_CLASSES:
-            rect = wt.RECT()
-            user32.GetWindowRect(fg, ctypes.byref(rect))
-            mon = user32.MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST)
+    def check_fullscreen(self) -> bool:
+        """Найти мониторы, где панель задач закрыта окном во весь экран (игра, видео, F11).
+
+        Смотрим не только активное окно (как раньше): видео в браузере остаётся на весь экран,
+        когда ты работаешь на другом мониторе, — панель задач под ним так и спрятана, а надпись
+        вылезала поверх видео (2026-12-05). Поэтому идём по окнам сверху вниз (z-порядок) до
+        панели задач каждого монитора: если выше неё есть видимое окно во весь монитор, там
+        полноэкранное окно. Прозрачные «накладки» поверх экрана, окна-инструменты, свёрнутые
+        и спрятанные системой окна не считаем. True — набор мониторов изменился."""
+        pending = {}  # монитор → его панель задач (пока не дошли до неё в z-порядке)
+        bounds = {}   # монитор → его прямоугольник
+        for bar in self.bars.values():
+            if not user32.IsWindow(bar.tray):
+                continue
+            mon = user32.MonitorFromWindow(bar.tray, MONITOR_DEFAULTTONEAREST)
             info = MONITORINFO()
             info.cbSize = ctypes.sizeof(MONITORINFO)
             if mon and user32.GetMonitorInfoW(mon, ctypes.byref(info)):
-                m = info.rcMonitor
+                pending[mon] = bar.tray
+                bounds[mon] = info.rcMonitor
+        ours = set(self.bars) | {self.host}
+        found = set()
+
+        def visit(hwnd, _lparam):
+            if not pending:
+                return False  # все панели пройдены — дальше смотреть незачем
+            if hwnd in ours:
+                return True
+            for mon, tray in list(pending.items()):
+                if hwnd == tray:
+                    del pending[mon]  # дошли до панели — выше неё окна во весь экран нет
+            if not pending or not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd) or _cloaked(hwnd):
+                return True
+            if user32.GetWindowLongW(hwnd, GWL_EXSTYLE) & (WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE):
+                return True
+            if _class_name(hwnd) in SHELL_CLASSES:
+                return True
+            rect = wt.RECT()
+            user32.GetWindowRect(hwnd, ctypes.byref(rect))
+            for mon in list(pending):
+                m = bounds[mon]
                 if rect.left <= m.left and rect.top <= m.top and rect.right >= m.right and rect.bottom >= m.bottom:
-                    monitor = mon
-        if monitor != self.fullscreen_monitor:
-            self.fullscreen_monitor = monitor
+                    found.add(mon)
+                    del pending[mon]
             return True
-        return False
+
+        user32.EnumWindows(ENUMWINDOWSPROC(visit), 0)
+        if found == self.fullscreen_monitors:
+            return False
+        log(f"Полноэкранное окно — надпись спрятана на мониторах: {len(found)}" if found
+            else "Полноэкранных окон больше нет — надпись видна везде")
+        self.fullscreen_monitors = found
+        return True
 
     def _on_win_event(self, _hook, _event, _hwnd, _id_object, _id_child, _thread, _time):
         try:
@@ -1632,6 +1715,9 @@ class TaskbarWidget:
                 if wparam == TIMER_ANIM:
                     self.render_all()  # очередной кадр (последний сам остановит таймер)
                 elif wparam == TIMER_PHRASE:
+                    # Заодно (раз в несколько секунд, пока надписей несколько) — не вышло ли окно
+                    # из полноэкранного режима без событий, на которые мы подписаны
+                    self.check_fullscreen()
                     self._next_phrase()
                 elif wparam in (TIMER_RESYNC, TIMER_RESYNC_LATE):
                     user32.KillTimer(self.host, wparam)
