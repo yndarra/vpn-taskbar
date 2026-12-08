@@ -243,6 +243,8 @@ WS_EX_NOACTIVATE = 0x08000000
 WS_EX_TRANSPARENT = 0x00000020
 GWL_EXSTYLE = -20
 DWMWA_CLOAKED = 14  # окно «спрятано» системой (другой рабочий стол, свёрнутое UWP)
+HWND_TOPMOST = -1
+SWP_NOSIZE, SWP_NOMOVE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SWP_NOOWNERZORDER = 0x1, 0x2, 0x10, 0x40, 0x200
 MA_NOACTIVATE = 3
 HTCLIENT = 1
 SW_HIDE = 0
@@ -1154,6 +1156,33 @@ def _class_name(hwnd) -> str:
 
 _sig(user32.GetWindowLongW, ctypes.c_long, wt.HWND, ctypes.c_int)
 _sig(user32.IsIconic, wt.BOOL, wt.HWND)
+_sig(user32.SetWindowPos, wt.BOOL, wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wt.UINT)
+_sig(user32.GetWindow, wt.HWND, wt.HWND, wt.UINT)
+GW_HWNDPREV = 3  # окно выше в z-порядке
+
+
+def _above(overlay, tray) -> bool:
+    """Надпись выше своей панели задач в z-порядке? Идём от панели вверх (выше неё — только
+    немногие окна «поверх всех», так что шагов мало)."""
+    h = user32.GetWindow(tray, GW_HWNDPREV)
+    for _ in range(500):
+        if not h:
+            return False
+        if h == overlay:
+            return True
+        h = user32.GetWindow(h, GW_HWNDPREV)
+    return False
+
+
+def _show_on_top(overlay):
+    """Показать надпись поверх её панели задач, не трогая фокус и саму панель.
+
+    Просто ShowWindow мало: пока надпись спрятана (полноэкранное окно на этом мониторе),
+    панель задач поднимается наверх, а спрятанное «владеемое» окно Windows с собой не
+    поднимает — показанная потом надпись оставалась ПОД панелью и не была видна
+    (2026-12-08: виджет был только на 2 мониторах из 3)."""
+    user32.SetWindowPos(overlay, HWND_TOPMOST, 0, 0, 0, 0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER)
 _sig(dwmapi.DwmGetWindowAttribute, ctypes.c_long, wt.HWND, wt.DWORD, ctypes.c_void_p, wt.DWORD)
 
 
@@ -1463,13 +1492,13 @@ class TaskbarWidget:
             # Ничего не поменялось — не перерисовываем. Но если Windows спрятала надпись
             # (панель пересоздавалась, монитор засыпал) — показать снова
             if not user32.IsWindowVisible(bar.overlay):
-                user32.ShowWindow(bar.overlay, SW_SHOWNOACTIVATE)
+                _show_on_top(bar.overlay)
             return
         img = self.painter.paint(lines, icon, height, scale, light, bar.hover, sweep)
         x = edge if side == "left" else edge - img.width
         self._blit(bar.overlay, img, x, rect.top)
         if bar.last_frame is None:
-            user32.ShowWindow(bar.overlay, SW_SHOWNOACTIVATE)
+            _show_on_top(bar.overlay)
         bar.last_frame = frame
 
     @staticmethod
@@ -1544,6 +1573,15 @@ class TaskbarWidget:
             return True
 
         user32.EnumWindows(ENUMWINDOWSPROC(visit), 0)
+
+        # Заодно: показанная надпись не должна оказаться под своей панелью (панель поднимается
+        # наверх после полноэкранного окна, сна мониторов) — тогда её не видно. Поднимаем.
+        for bar in self.bars.values():
+            if (bar.last_frame is not None and user32.IsWindow(bar.tray) and user32.IsWindowVisible(bar.overlay)
+                    and not _above(bar.overlay, bar.tray)):
+                _show_on_top(bar.overlay)
+                log("Надпись оказалась под панелью задач — подняли наверх")
+
         if found == self.fullscreen_monitors:
             return False
         log(f"Полноэкранное окно — надпись спрятана на мониторах: {len(found)}" if found
